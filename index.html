@@ -165,13 +165,32 @@ function linkOsm(lat, lon, wayId) {
 
 var CHAVE_CICLO = 'autoprop-ciclovias';
 function lerCiclo() { try { return JSON.parse(localStorage.getItem(CHAVE_CICLO) || '{}'); } catch (e) { return {}; } }
-function marcarCiclovia(wayId, tags, latlng, marcar) {
-  // vale para a rua toda (mesmo nome, num raio de 3 km); sem nome, só o trecho tocado
+// vale para a rua toda (mesmo nome, num raio de 3 km); sem nome, só o trecho tocado
+function idsDaRua(wayId, tags, latlng) {
   var ids = [wayId];
   if (tags && tags.name) viasCarregadas.forEach(function (v) {
     if (v.t.name !== tags.name || v.i === wayId) return;
     for (var k = 0; k < v.g.length; k += 3) if (Rota.haversine(latlng.lat, latlng.lng, v.g[k][0], v.g[k][1]) < 3000) { ids.push(v.i); return; }
   });
+  return ids;
+}
+
+var CHAVE_VEL = 'autoprop-velocidades';
+function lerVel() { try { return JSON.parse(localStorage.getItem(CHAVE_VEL) || '{}'); } catch (e) { return {}; } }
+function definirVelocidade(wayId, tags, latlng) {
+  var atual = tags.maxspeed ? String(parseInt(tags.maxspeed, 10) || '') : '';
+  var txt = window.prompt('Velocidade desta rua em km/h (deixe vazio para tirar a sua marcação)', atual);
+  if (txt === null) return;
+  var n = parseInt(txt, 10), ids = idsDaRua(wayId, tags, latlng), m = lerVel();
+  if (!txt.trim() || !(n > 0)) ids.forEach(function (id) { delete m[id]; });
+  else ids.forEach(function (id) { m[id] = n; });
+  try { localStorage.setItem(CHAVE_VEL, JSON.stringify(m)); } catch (e) {}
+  aviso(n > 0 ? 'Velocidade ' + n + ' km/h marcada em ' + ids.length + ' trechos. Atualizando…' : 'Marcação tirada. Atualizando…');
+  setTimeout(function () { location.reload(); }, 600);
+}
+
+function marcarCiclovia(wayId, tags, latlng, marcar) {
+  var ids = idsDaRua(wayId, tags, latlng);
   var m = lerCiclo();
   ids.forEach(function (id) { if (marcar) m[id] = 1; else delete m[id]; });
   try { localStorage.setItem(CHAVE_CICLO, JSON.stringify(m)); } catch (e) {}
@@ -194,6 +213,12 @@ function acoes(latlng, wayId, tags) {
     bc.textContent = meu ? 'Tirar a ciclovia daqui' : 'Tem ciclovia aqui';
     bc.addEventListener('click', function () { mapa.closePopup(); marcarCiclovia(wayId, tags, latlng, !meu); });
     d.appendChild(bc);
+  }
+  if (wayId) {
+    var bv = document.createElement('button'); bv.className = 'acao'; bv.style.background = '#8d6e00';
+    bv.textContent = tags && tags.__vel ? 'Mudar a velocidade (' + tags.__vel + ')' : 'Definir velocidade desta rua';
+    bv.addEventListener('click', function () { mapa.closePopup(); definirVelocidade(wayId, tags, latlng); });
+    d.appendChild(bv);
   }
   d.appendChild(linkOsm(latlng.lat, latlng.lng, wayId));
   return d;
@@ -317,7 +342,7 @@ function popup(tags, c, latlng, wayId) {
   linha(NOME[c.tipo], 'color:' + COR[c.tipo] + ';font-weight:bold');
   linha(c.motivo);
   linha('Tipo no mapa: ' + (tags.highway || '-'));
-  linha('Velocidade marcada: ' + (tags.maxspeed || 'não marcada'));
+  linha('Velocidade marcada: ' + (tags.maxspeed || 'não marcada') + (tags.__vel ? ' (definida por você)' : ''));
   linha('Piso: ' + nomePiso(tags.surface));
   if (tags.lit) linha('Iluminação: ' + (tags.lit === 'yes' ? 'sim' : tags.lit === 'no' ? 'não' : tags.lit));
   if (tags.oneway === 'yes') linha('Mão única');
@@ -353,7 +378,10 @@ function desenhar(vias) {
 aviso('Carregando…');
 fetch('vias.json?v=3')
   .then(function (r) { if (!r.ok) throw new Error('erro ' + r.status); return r.json(); })
-  .then(function (vias) { var meusCiclos = lerCiclo(); vias.forEach(function (v) { if (meusCiclos[v.i]) v.t = Object.assign({}, v.t, { oneway: 'no', __meu: '1' }); });
+  .then(function (vias) { var meusCiclos = lerCiclo(), minhasVel = lerVel(); vias.forEach(function (v) {
+      if (meusCiclos[v.i]) v.t = Object.assign({}, v.t, { oneway: 'no', __meu: '1' });
+      if (minhasVel[v.i]) v.t = Object.assign({}, v.t, { maxspeed: String(minhasVel[v.i]), 'maxspeed:type': 'sign', __vel: String(minhasVel[v.i]) });
+    });
     viasCarregadas = vias; desenhar(vias); aviso(''); carregarPontos(); })
   .catch(function (e) { aviso('Não foi possível carregar as vias (' + String(e && e.message || e).slice(0, 40) + ')'); });
 
