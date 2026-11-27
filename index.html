@@ -128,6 +128,7 @@ function velocidade(v) {
 // devolve { tipo, motivo }
 function classificar(tags, nomes) {
   var hw = tags.highway || '';
+  if (tags.__meu) return { tipo: 'ciclovia', motivo: 'Ciclovia marcada por você neste aparelho (nos dois sentidos).' };
   if (hw === 'cycleway') return { tipo: 'ciclovia', motivo: 'Marcada no mapa como ciclovia.' };
   if (/^(path|footway|pedestrian|track)$/.test(hw)) return { tipo: 'ciclovia', motivo: 'Caminho marcado no mapa como próprio para bicicleta.' };
   var lados = [tags.cycleway, tags['cycleway:left'], tags['cycleway:right'], tags['cycleway:both']];
@@ -162,7 +163,23 @@ function linkOsm(lat, lon, wayId) {
   d.appendChild(a); return d;
 }
 
-function acoes(latlng, wayId) {
+var CHAVE_CICLO = 'autoprop-ciclovias';
+function lerCiclo() { try { return JSON.parse(localStorage.getItem(CHAVE_CICLO) || '{}'); } catch (e) { return {}; } }
+function marcarCiclovia(wayId, tags, latlng, marcar) {
+  // vale para a rua toda (mesmo nome, num raio de 3 km); sem nome, só o trecho tocado
+  var ids = [wayId];
+  if (tags && tags.name) viasCarregadas.forEach(function (v) {
+    if (v.t.name !== tags.name || v.i === wayId) return;
+    for (var k = 0; k < v.g.length; k += 3) if (Rota.haversine(latlng.lat, latlng.lng, v.g[k][0], v.g[k][1]) < 3000) { ids.push(v.i); return; }
+  });
+  var m = lerCiclo();
+  ids.forEach(function (id) { if (marcar) m[id] = 1; else delete m[id]; });
+  try { localStorage.setItem(CHAVE_CICLO, JSON.stringify(m)); } catch (e) {}
+  aviso(marcar ? 'Ciclovia marcada em ' + ids.length + ' trechos. Atualizando…' : 'Ciclovia tirada. Atualizando…');
+  setTimeout(function () { location.reload(); }, 600);
+}
+
+function acoes(latlng, wayId, tags) {
   var d = document.createElement('div');
   [['Sair daqui', 'origem'], ['Ir até aqui', 'destino'], ['Salvar lugar aqui', 'salvar']].forEach(function (a) {
     var b = document.createElement('button'); b.className = 'acao'; b.textContent = a[0];
@@ -172,6 +189,12 @@ function acoes(latlng, wayId) {
     });
     d.appendChild(b);
   });
+  if (wayId) {
+    var meu = tags && tags.__meu, bc = document.createElement('button'); bc.className = 'acao'; bc.style.background = meu ? '#999' : '#0d6b2e';
+    bc.textContent = meu ? 'Tirar a ciclovia daqui' : 'Tem ciclovia aqui';
+    bc.addEventListener('click', function () { mapa.closePopup(); marcarCiclovia(wayId, tags, latlng, !meu); });
+    d.appendChild(bc);
+  }
   d.appendChild(linkOsm(latlng.lat, latlng.lng, wayId));
   return d;
 }
@@ -299,7 +322,7 @@ function popup(tags, c, latlng, wayId) {
   if (tags.lit) linha('Iluminação: ' + (tags.lit === 'yes' ? 'sim' : tags.lit === 'no' ? 'não' : tags.lit));
   if (tags.oneway === 'yes') linha('Mão única');
   var todas = Object.keys(tags).map(function (k) { return k + '=' + tags[k]; }).join('\n');
-  d.appendChild(acoes(latlng, wayId));
+  d.appendChild(acoes(latlng, wayId, tags));
   linha(todas, 'white-space:pre-wrap;color:#666;font-size:11px;margin-top:6px');
   return d;
 }
@@ -330,7 +353,8 @@ function desenhar(vias) {
 aviso('Carregando…');
 fetch('vias.json?v=3')
   .then(function (r) { if (!r.ok) throw new Error('erro ' + r.status); return r.json(); })
-  .then(function (vias) { viasCarregadas = vias; desenhar(vias); aviso(''); carregarPontos(); })
+  .then(function (vias) { var meusCiclos = lerCiclo(); vias.forEach(function (v) { if (meusCiclos[v.i]) v.t = Object.assign({}, v.t, { oneway: 'no', __meu: '1' }); });
+    viasCarregadas = vias; desenhar(vias); aviso(''); carregarPontos(); })
   .catch(function (e) { aviso('Não foi possível carregar as vias (' + String(e && e.message || e).slice(0, 40) + ')'); });
 
 
@@ -790,27 +814,59 @@ function mostrarAchados(itens) {
   fechar.addEventListener('click', fecharAchados); achados.appendChild(fechar);
 }
 
+var MSG_SEM = 'Não encontrei esse lugar. Dica: no Google Maps, segure o dedo no lugar, copie as coordenadas e cole aqui na busca.';
 function semResultado() {
-  achados.textContent = 'Não encontrei esse lugar em Jacareí.';
-  setTimeout(function () { if (achados.textContent === 'Não encontrei esse lugar em Jacareí.') fecharAchados(); }, 4000);
+  achados.textContent = MSG_SEM;
+  setTimeout(function () { if (achados.textContent === MSG_SEM) fecharAchados(); }, 8000);
 }
+
+// aceita coordenadas ou links de mapa colados na busca
+function lerCoordenadas(q) {
+  var m = q.match(/@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/) || q.match(/!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)/) ||
+    q.match(/[?&](?:ll|q|query|destination|daddr|sll|center)=(-?\d{1,2}\.\d+)(?:,|%2C)(-?\d{1,3}\.\d+)/) ||
+    q.match(/^\s*\(?(-?\d{1,2}\.\d{3,})\s*[,;]?\s*(-?\d{1,3}\.\d{3,})\)?\s*$/) ||
+    q.match(/^\s*\(?(-?\d{1,2},\d{3,})\s*[;\s]\s*(-?\d{1,3},\d{3,})\)?\s*$/);
+  if (!m) return null;
+  var la = parseFloat(m[1].replace(',', '.')), lo = parseFloat(m[2].replace(',', '.'));
+  return (Math.abs(la) <= 90 && Math.abs(lo) <= 180) ? { lat: la, lon: lo } : null;
+}
+function naRegiao(la, lo) { return la > -23.5 && la < -22.95 && lo > -46.15 && lo < -45.6; }
 
 var campoBusca = document.getElementById('busca'), achados = document.getElementById('achados');
 function buscar() {
   var q = campoBusca.value.trim(); if (!q) return;
+  var c = lerCoordenadas(q);
+  if (c) { achados.textContent = ''; campoBusca.blur(); definir('destino', c.lat, c.lon, 'Ponto colado'); return; }
   achados.textContent = 'Buscando…';
   var pronto = indiceBusca ? Promise.resolve() : fetch('lugares.json?v=2').then(function (r) { return r.ok ? r.json() : []; }).catch(function () { return []; }).then(function (l) { indiceBusca = montarIndice(l); });
   pronto.then(function () {
     var locais = buscarLocal(q).map(function (x) { return { nome: x.e.n, tipo: x.e.t, lat: x.e.lat, lon: x.e.lon, dist: x.d }; });
-    if (locais.length >= 3 && !/\d/.test(q)) { mostrarAchados(locais); return; }
-    return fetch('https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=br&bounded=1&viewbox=-46.12,-23.00,-45.65,-23.45&accept-language=pt-BR&q=' + encodeURIComponent(q))
+    if (locais.length >= 5 && !/\d/.test(q)) { mostrarAchados(locais); return; }
+    var centro = marcador ? marcador.getLatLng() : mapa.getCenter();
+    var nomi = fetch('https://nominatim.openstreetmap.org/search?format=json&limit=6&countrycodes=br&bounded=1&viewbox=-46.12,-23.00,-45.65,-23.45&accept-language=pt-BR&q=' + encodeURIComponent(q))
       .then(function (r) { if (!r.ok) throw new Error('erro ' + r.status); return r.json(); })
-      .then(function (lista) {
-        var extras = lista.map(function (x) { return { nome: x.display_name.split(',').slice(0, 3).join(','), tipo: '', lat: parseFloat(x.lat), lon: parseFloat(x.lon), dist: null }; });
-        var todos = locais.concat(extras);
-        if (!todos.length) semResultado(); else mostrarAchados(todos);
+      .then(function (lista) { return lista.map(function (x) { return { nome: x.display_name.split(',').slice(0, 3).join(','), tipo: '', lat: parseFloat(x.lat), lon: parseFloat(x.lon) }; }); })
+      .catch(function () { return []; });
+    var foto = fetch('https://photon.komoot.io/api/?limit=8&lat=' + centro.lat.toFixed(4) + '&lon=' + centro.lng.toFixed(4) + '&q=' + encodeURIComponent(q))
+      .then(function (r) { if (!r.ok) throw new Error('erro ' + r.status); return r.json(); })
+      .then(function (j) {
+        return (j.features || []).map(function (f) {
+          var pr = f.properties || {}, co = f.geometry.coordinates;
+          var nome = pr.name || ((pr.street || '') + (pr.housenumber ? ', ' + pr.housenumber : ''));
+          return { nome: nome + (pr.city || pr.district ? ' · ' + (pr.district || pr.city) : ''), tipo: '', lat: co[1], lon: co[0] };
+        });
       })
-      .catch(function () { if (locais.length) mostrarAchados(locais); else semResultado(); });
+      .catch(function () { return []; });
+    return Promise.all([nomi, foto]).then(function (r) {
+      var extras = r[0].concat(r[1]).filter(function (x) { return x.nome && !isNaN(x.lat) && naRegiao(x.lat, x.lon); });
+      var todos = locais.slice();
+      extras.forEach(function (x) {
+        x.dist = Rota.haversine(centro.lat, centro.lng, x.lat, x.lon);
+        var repetido = todos.some(function (y) { return Rota.haversine(y.lat, y.lon, x.lat, x.lon) < 40; });
+        if (!repetido) todos.push(x);
+      });
+      if (!todos.length) semResultado(); else mostrarAchados(todos.slice(0, 10));
+    });
   });
 }
 document.getElementById('buscar').addEventListener('click', buscar);
